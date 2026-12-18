@@ -4,9 +4,13 @@
 Runs in GitHub Actions (.github/workflows/wind.yml); .github/scripts/ftp-wind.sh uploads the result. The roarz app
 (public/js/wind/ in the app repository) decodes it – keep both sides in step when the format changes.
 
-Source: https://opendata.dwd.de/weather/nwp/icon-eu/grib/{HH}/{var}/
-        icon-eu_europe_regular-lat-lon_single-level_{YYYYMMDDHH}_{step:03d}_{VAR}.grib2.bz2
-        (regular 0.0625° grid, 1377 × 657 points, lon −23.5…62.5, lat 29.5…70.5; CCSDS-packed GRIB2)
+Source: https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p/{VAR}/r/{YYYY-MM-DDTHH:MM}/s/PT{step:03d}H00M.grib2
+        (since December 2026; CCSDS-packed GRIB2 on the native ICON triangular grid, about 770,000 cells; the cell
+        centres come from CLAT/CLON of the same run, the land fraction from FR_LAND)
+
+Every field is interpolated linearly (Delaunay triangulation of the cell centres, barycentric weights computed once
+per run) onto the regular grid the app expects: 0.0625°, 1377 × 657 points, lon −23.5…62.5, lat 29.5…70.5 (TARGET_GRID,
+the grid of DWD's former regular lat-lon files – the output format did not change).
 
 Output (one folder per model run):
   {out}/{run}/map/step_000.png … step_048.png     map texture, downsampled: R = u, G = v, B = gust
@@ -20,7 +24,8 @@ the northernmost row. Tiles without any land point (DWD land fraction FR_LAND) a
 
 Rules: only a run whose files for ALL variables and ALL steps exist is processed; a newer run is published,
 otherwise nothing happens (the published data stays as it is). Any download or decoding error aborts the run with
-a non-zero exit code before latest.json is written.
+a non-zero exit code before latest.json is written. If there is nothing newer to publish and the published run is
+older than MAX_PUBLISHED_AGE_H, the script fails too, so that a changed source does not go unnoticed.
 
 Usage: python pipeline/icon_wind.py --out build/wind [--published latest.json] [--run YYYYMMDDHH]
 """
@@ -28,7 +33,6 @@ Usage: python pipeline/icon_wind.py --out build/wind [--published latest.json] [
 from __future__ import annotations
 
 import argparse
-import bz2
 import io
 import json
 import math
@@ -38,6 +42,7 @@ import shutil
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -47,24 +52,25 @@ from typing import Callable, Iterable
 
 import numpy as np
 
-BASE_URL = 'https://opendata.dwd.de/weather/nwp/icon-eu/grib'
-FILE_TEMPLATE = 'icon-eu_europe_regular-lat-lon_single-level_{run}_{step:03d}_{var}.grib2.bz2'
-LAND_TEMPLATE = 'icon-eu_europe_regular-lat-lon_time-invariant_{run}_FR_LAND.grib2.bz2'
+BASE_URL = 'https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p'
+FILE_TEMPLATE = 'PT{step:03d}H00M.grib2'
+CONSTANT_FILE = FILE_TEMPLATE.format(step=0)  # time-invariant fields (CLAT, CLON, FR_LAND) exist as step 0 of each run
 
-# DWD directory name → our name. Map + stands: u, v, gust. Stands only: the rest.
+# DWD parameter name → our name. Map + stands: u, v, gust. Stands only: the rest.
 VARIABLES = {
-    'u_10m': 'u',
-    'v_10m': 'v',
-    'vmax_10m': 'gust',
-    't_2m': 't2m',
-    'tot_prec': 'tot_prec',
-    'clct': 'clct',
-    'pmsl': 'pmsl',
+    'U_10M': 'u',
+    'V_10M': 'v',
+    'VMAX_10M': 'gust',
+    'T_2M': 't2m',
+    'TOT_PREC': 'tot_prec',
+    'CLCT': 'clct',
+    'PMSL': 'pmsl',
 }
 
 MAX_STEP = 48  # hourly steps 0…48
 RUN_INTERVAL_H = 3  # ICON-EU runs at 00, 03, …, 21 UTC
 LOOKBACK_RUNS = 8  # DWD keeps about one day of runs
+MAX_PUBLISHED_AGE_H = 12  # nothing newer and the published run older than this → fail (normally at most ≈ 8 h)
 DOWNSAMPLE = 2  # map texture: every 2nd grid point
 TILE_SIZE = 128  # stand tiles: grid points per side
 
@@ -164,6 +170,70 @@ class Grid:
         return {'width': self.width, 'height': self.height, 'dlon': self.dlon, 'dlat': self.dlat, **self.bbox(0, 0, self.width, self.height)}
 
 
+TARGET_GRID = Grid(west=-23.5, north=70.5, dlon=0.0625, dlat=0.0625, width=1377, height=657)
+
+
+def grid_points(grid: Grid) -> tuple[np.ndarray, np.ndarray]:
+    """Latitudes and longitudes of all grid points (H × W each, row 0 = north)."""
+    lon = grid.west + grid.dlon * np.arange(grid.width)
+    lat = grid.north - grid.dlat * np.arange(grid.height)
+    glon, glat = np.meshgrid(lon, lat)
+    return glat, glon
+
+
+@dataclass(frozen=True)
+class Remap:
+    """Linear interpolation from scattered source points (ICON cells) onto a regular grid."""
+
+    grid: Grid
+    vertices: np.ndarray  # (H·W, 3) source indices of the enclosing triangle
+    weights: np.ndarray  # (H·W, 3) barycentric weights, summing to 1
+    sources: int  # number of source points the remap was built for
+
+    def apply(self, values: np.ndarray) -> np.ndarray:
+        values = np.asarray(values, dtype=np.float64)
+        if values.shape != (self.sources,):
+            raise PipelineError(f'field has {values.size} points, the grid {self.sources}')
+        out = np.einsum('ij,ij->i', values[self.vertices], self.weights)
+        return out.reshape(self.grid.height, self.grid.width)
+
+
+def plane(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
+    """Roughly equal-area plane (x = lon · cos lat, y = lat) for the triangulation: no long thin triangles in the north."""
+    lat = np.asarray(lat, dtype=np.float64)
+    return np.column_stack([np.asarray(lon, dtype=np.float64).ravel() * np.cos(np.radians(lat.ravel())), lat.ravel()])
+
+
+def build_remap(lat: np.ndarray, lon: np.ndarray, grid: Grid) -> Remap:
+    """Barycentric weights of every grid point in the Delaunay triangulation of the source points.
+
+    Grid points outside the triangulation (only possible at the edge of the domain) take the nearest source point.
+    """
+    from scipy.spatial import Delaunay, cKDTree  # lazily: only the build needs SciPy
+
+    lat, lon = np.asarray(lat, dtype=np.float64).ravel(), np.asarray(lon, dtype=np.float64).ravel()
+    if lat.shape != lon.shape or lat.size < 3:
+        raise PipelineError('grid coordinates CLAT/CLON do not match')
+    lon = np.where(lon > 180, lon - 360, lon)
+    tri = Delaunay(plane(lat, lon))
+    glat, glon = grid_points(grid)
+    q = plane(glat, glon)
+    simplex = tri.find_simplex(q)
+    inside = simplex >= 0
+    t = tri.transform[simplex[inside]]
+    b = np.einsum('nij,nj->ni', t[:, :2], q[inside] - t[:, 2])
+    vertices = np.zeros((q.shape[0], 3), dtype=np.int64)
+    weights = np.zeros((q.shape[0], 3), dtype=np.float64)
+    vertices[inside] = tri.simplices[simplex[inside]]
+    weights[inside] = np.column_stack([b, 1.0 - b.sum(axis=1)])
+    if not inside.all():
+        _, nearest = cKDTree(plane(lat, lon)).query(q[~inside])
+        vertices[~inside] = nearest[:, None]
+        weights[~inside] = (1.0, 0.0, 0.0)
+        print(f'  {int((~inside).sum())} grid points outside the model domain – nearest cell used.')
+    return Remap(grid, vertices, np.clip(weights, 0.0, 1.0), lat.size)
+
+
 def downsampled(grid: Grid, factor: int) -> Grid:
     return Grid(grid.west, grid.north, grid.dlon * factor, grid.dlat * factor, (grid.width - 1) // factor + 1, (grid.height - 1) // factor + 1)
 
@@ -217,17 +287,25 @@ def candidate_runs(now: datetime, count: int = LOOKBACK_RUNS) -> list[datetime]:
     return [latest - timedelta(hours=RUN_INTERVAL_H * i) for i in range(count)]
 
 
+def run_dir_url(param: str, run: datetime) -> str:
+    """DWD folder of one parameter and run, e.g. …/U_10M/r/2026-12-18T15%3A00/s/"""
+    return f"{BASE_URL}/{param}/r/{urllib.parse.quote(run.strftime('%Y-%m-%dT%H:%M'), safe='')}/s/"
+
+
+def file_url(param: str, run: datetime, step: int) -> str:
+    return run_dir_url(param, run) + FILE_TEMPLATE.format(step=step)
+
+
 def required_files(run: datetime, max_step: int = MAX_STEP) -> dict[str, list[str]]:
-    """DWD directory → file names that must all exist for the run."""
-    name = run_name(run)
-    return {d: [FILE_TEMPLATE.format(run=name, step=s, var=d.upper()) for s in range(max_step + 1)] for d in VARIABLES}
+    """DWD parameter → file names that must all exist for the run (CLAT/CLON: the grid, needed for everything)."""
+    files = {p: [FILE_TEMPLATE.format(step=s) for s in range(max_step + 1)] for p in VARIABLES}
+    return {**files, 'CLAT': [CONSTANT_FILE], 'CLON': [CONSTANT_FILE]}
 
 
 def run_complete(run: datetime, listing: Callable[[str], set[str]], max_step: int = MAX_STEP) -> bool:
     """True if every variable has every step. `listing(dir_url)` returns the file names in a DWD directory."""
-    hh = f'{run.hour:02d}'
     for directory, files in required_files(run, max_step).items():
-        available = listing(f'{BASE_URL}/{hh}/{directory}/')
+        available = listing(run_dir_url(directory, run))
         missing = [f for f in files if f not in available]
         if missing:
             print(f'  {run_name(run)}: {directory} incomplete ({len(missing)} of {len(files)} files missing)')
@@ -277,7 +355,7 @@ def dwd_listing(url: str) -> set[str]:
             html = http_get(url).decode('utf-8', 'replace')
         except PipelineError:
             html = ''
-        _listing_cache[url] = set(re.findall(r'href="([^"/?]+\.grib2\.bz2)"', html))
+        _listing_cache[url] = set(re.findall(r'href="([^"/?]+\.grib2)"', html))
     return _listing_cache[url]
 
 
@@ -286,31 +364,24 @@ def dwd_listing(url: str) -> set[str]:
 
 @dataclass
 class Field:
-    values: np.ndarray  # north-up (row 0 = north), float64
-    grid: Grid
+    values: np.ndarray  # one value per ICON cell (1-D, float64)
+    grid: str  # uuidOfHGrid – all fields of a run must be on the grid of CLAT/CLON
     run: str  # YYYYMMDDHH from dataDate/dataTime
     step: int  # end step in hours
 
 
 def decode_grib(data: bytes) -> Field:
-    """Decode one bz2-compressed GRIB2 message (regular lat/lon) with ecCodes."""
+    """Decode one GRIB2 message on the native ICON grid (unstructured_grid) with ecCodes."""
     import eccodes  # lazily: the unit tests do not need ecCodes
 
     try:
-        raw = bz2.decompress(data)
-    except (OSError, ValueError) as err:
-        raise PipelineError(f'bz2: {err}') from err
-    h = eccodes.codes_new_from_message(raw)
+        h = eccodes.codes_new_from_message(data)
+    except Exception as err:
+        raise PipelineError(f'GRIB: {err}') from err
     try:
-        if eccodes.codes_get(h, 'gridType') != 'regular_ll':
-            raise PipelineError('unexpected grid type')
-        ni, nj = eccodes.codes_get(h, 'Ni'), eccodes.codes_get(h, 'Nj')
-        lat1 = eccodes.codes_get_double(h, 'latitudeOfFirstGridPointInDegrees')
-        lat2 = eccodes.codes_get_double(h, 'latitudeOfLastGridPointInDegrees')
-        lon1 = eccodes.codes_get_double(h, 'longitudeOfFirstGridPointInDegrees')
-        dlon = eccodes.codes_get_double(h, 'iDirectionIncrementInDegrees')
-        dlat = eccodes.codes_get_double(h, 'jDirectionIncrementInDegrees')
-        north_first = eccodes.codes_get(h, 'jScansPositively') == 0
+        if eccodes.codes_get(h, 'gridType') != 'unstructured_grid':
+            raise PipelineError(f"unexpected grid type {eccodes.codes_get(h, 'gridType')}")
+        grid = eccodes.codes_get_string(h, 'uuidOfHGrid')
         values = eccodes.codes_get_values(h).astype(np.float64)
         if eccodes.codes_get(h, 'bitmapPresent'):
             values[values == eccodes.codes_get_double(h, 'missingValue')] = np.nan
@@ -323,15 +394,9 @@ def decode_grib(data: bytes) -> Field:
         raise PipelineError(f'GRIB: {err}') from err
     finally:
         eccodes.codes_release(h)
-    if values.size != ni * nj:
-        raise PipelineError(f'value count {values.size} != {ni}×{nj}')
     if not np.all(np.isfinite(values)):
         raise PipelineError('missing values in field')
-    values = values.reshape(nj, ni)
-    if not north_first:
-        values = values[::-1]
-    west = lon1 - 360 if lon1 > 180 else lon1
-    return Field(values, Grid(west, max(lat1, lat2), dlon, dlat, ni, nj), run, step)
+    return Field(values, grid, run, step)
 
 
 # ---------------------------------------------------------------------------------------------- build
@@ -358,6 +423,7 @@ def build_run(
     previous: str | None = None,
     fetch: Callable[[str], bytes] = http_get,
     decoder: Callable[[bytes], Field] = decode_grib,
+    grid: Grid = TARGET_GRID,
     max_step: int = MAX_STEP,
     factor: int = DOWNSAMPLE,
     tile_size: int = TILE_SIZE,
@@ -369,29 +435,39 @@ def build_run(
     in {out} and latest.json is not touched.
     """
     name = run_name(run)
-    hh = f'{run.hour:02d}'
     stats = Stats()
     tmp = out / f'.tmp-{name}'
     final = out / name
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True)
     try:
+        coords = {}
+        for param in ('CLAT', 'CLON'):
+            try:
+                coords[param] = decoder(fetch(file_url(param, run, 0)))
+            except Exception as err:
+                raise PipelineError(f'{param}: grid coordinates not available: {err}') from err
+        if coords['CLAT'].grid != coords['CLON'].grid:
+            raise PipelineError('CLAT and CLON are on different grids')
+        source_grid = coords['CLAT'].grid
+        started = time.monotonic()
+        remap = build_remap(coords['CLAT'].values, coords['CLON'].values, grid)
+        print(f'  Interpolation weights for {remap.sources} cells → {grid.width} × {grid.height} points: {time.monotonic() - started:.0f} s')
+
         land = None
         try:
-            land_field = decoder(fetch(f'{BASE_URL}/{hh}/fr_land/{LAND_TEMPLATE.format(run=name)}'))
-            land = land_field.values
-        except PipelineError as err:
+            land_field = decoder(fetch(file_url('FR_LAND', run, 0)))
+            if land_field.grid != source_grid:
+                raise PipelineError('different grid')
+            land = remap.apply(land_field.values)
+        except Exception as err:
             print(f'  Land mask not available ({err}) – keeping all tiles.')
-
-        grid: Grid | None = None
-        meta_tiles: dict[str, dict] = {}
+        meta_tiles = tile_layout(grid, tile_size, land)
         prev_accum = None
         steps = []
 
         def load(step: int) -> dict[str, Field]:
-            urls = {
-                key: f'{BASE_URL}/{hh}/{d}/{FILE_TEMPLATE.format(run=name, step=step, var=d.upper())}' for d, key in VARIABLES.items()
-            }
+            urls = {key: file_url(param, run, step) for param, key in VARIABLES.items()}
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 blobs = dict(zip(urls, pool.map(fetch, urls.values())))
             stats.downloaded_files += len(blobs)
@@ -404,7 +480,9 @@ def build_run(
                     raise PipelineError(f'{key} step {step}: decoding failed: {err}') from err
                 if f.run != name or f.step != step:
                     raise PipelineError(f'{key} step {step}: file contains run {f.run} step {f.step}')
-                fields[key] = f
+                if f.grid != source_grid:
+                    raise PipelineError(f'{key} step {step}: grid differs from CLAT/CLON')
+                fields[key] = remap.apply(f.values)
             return fields
 
         # Download the next step while the current one is encoded.
@@ -415,26 +493,16 @@ def build_run(
                 if step < max_step:
                     pending = prefetch.submit(load, step + 1)
 
-                if grid is None:
-                    grid = fields['u'].grid
-                    if land is not None and land.shape != (grid.height, grid.width):
-                        print('  Land mask has a different grid – keeping all tiles.')
-                        land = None
-                    meta_tiles = tile_layout(grid, tile_size, land)
-                for key, f in fields.items():
-                    if f.grid != grid:
-                        raise PipelineError(f'{key} step {step}: grid differs from u_10m')
-
                 values = {
-                    'u': fields['u'].values,
-                    'v': fields['v'].values,
-                    'gust': fields['gust'].values,
-                    't2m': fields['t2m'].values - 273.15,
-                    'precip': deaccumulate(fields['tot_prec'].values, prev_accum),
-                    'clct': fields['clct'].values,
-                    'pmsl': fields['pmsl'].values / 100.0,
+                    'u': fields['u'],
+                    'v': fields['v'],
+                    'gust': fields['gust'],
+                    't2m': fields['t2m'] - 273.15,
+                    'precip': deaccumulate(fields['tot_prec'], prev_accum),
+                    'clct': fields['clct'],
+                    'pmsl': fields['pmsl'] / 100.0,
                 }
-                prev_accum = fields['tot_prec'].values
+                prev_accum = fields['tot_prec']
 
                 wind = encode_channels(values, WIND_CHANNELS)
                 weather = encode_channels(values, WEATHER_CHANNELS)
@@ -449,7 +517,6 @@ def build_run(
                         stats.write(path, data)
                 steps.append({'step': step, 'time': iso(run + timedelta(hours=step))})
 
-        assert grid is not None
         small = downsampled(grid, factor)
         meta = {
             'version': 1,
@@ -505,6 +572,17 @@ def published_runs(path: Path | None) -> tuple[str | None, str | None]:
     return (valid(data.get('run')), valid(data.get('previous'))) if isinstance(data, dict) else (None, None)
 
 
+def check_published_age(published: str | None, now: datetime, max_age_h: float = MAX_PUBLISHED_AGE_H) -> None:
+    """Fail when nothing newer can be published and the published data is too old (e.g. DWD changed its paths)."""
+    if published is None:
+        raise PipelineError('nothing published and no complete run at the DWD – check the source (BASE_URL)')
+    age = (now - parse_run(published)).total_seconds() / 3600
+    if age > max_age_h:
+        raise PipelineError(
+            f'published run {published} is {age:.0f} h old and the DWD has no newer complete run – check the source (BASE_URL)'
+        )
+
+
 def summary(lines: list[str]) -> None:
     text = '\n'.join(lines)
     print(text)
@@ -542,6 +620,7 @@ def main(argv: list[str] | None = None) -> int:
     if run is None:
         summary(['### Wind data', f'Nothing to publish – the published run ({published or "none"}) stays.'])
         set_output('run', '')
+        check_published_age(published, datetime.now(timezone.utc))
         return 0
 
     print(f'Processing run {run_name(run)} …')
