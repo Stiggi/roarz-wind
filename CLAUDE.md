@@ -34,6 +34,9 @@ dorthin zeigt; die App nutzt die Subdomain nicht).
   verhindert, dass GitHub den Cron nach 60 Tagen ohne Aktivität abschaltet.
 - `pipeline/icon_wind.py` verarbeitet nur einen Lauf, dessen Dateien für **alle** Variablen und Schritte 000–048
   vorhanden sind, und nur wenn er neuer ist als der veröffentlichte. Fehler → Abbruch vor `latest.json`.
+  Quelle: `opendata.dwd.de/weather/nwp/v1/m/icon-eu/p/` (natives ICON-Dreiecksgitter, seit Dezember 2026); die Pipeline
+  interpoliert linear (Delaunay über CLAT/CLON) auf das reguläre 0,0625°-Gitter, das Ausgabeformat blieb gleich.
+  Ist der veröffentlichte Lauf älter als 12 h und nichts Neueres da, schlägt der Job fehl (`MAX_PUBLISHED_AGE_H`).
 - `.github/scripts/ftp-wind.sh`: Laufordner hochladen → Vollständigkeit prüfen → `latest.json` zuletzt umschalten →
   alle Läufe außer dem neuen und dem vorherigen löschen. Das Löschen erledigt der Server (`POST` auf den Endpunkt der
   App, `WIND_CLEANUP_URL`/Secret `WIND_CLEANUP_TOKEN`, Header `X-Wind-Token`; den Token nie ausgeben); nur wenn das

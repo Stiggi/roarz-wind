@@ -7,7 +7,8 @@
 # Steps: fetch the published latest.json → pipeline/icon_wind.py picks the newest COMPLETE run (all variables,
 # steps 0–48) and only builds it if it is newer → .github/scripts/ftp-wind.sh uploads the run folder, verifies
 # it, switches latest.json last and deletes all but the last two runs. Any failure leaves the published data as
-# it is (the job fails loudly).
+# it is (the job fails loudly). Nothing newer and the published run older than 12 h fails the job too (changed
+# DWD paths or format would otherwise go unnoticed behind green runs).
 #
 # Only schedule and workflow_dispatch – never pull_request: the job holds the FTP secrets.
 #
