@@ -12,9 +12,12 @@ picks it up soon after it is complete and covers scheduled runs that GitHub drop
 FTP secrets of the environment `live`:
 
 1. `.github/scripts/ftp-wind.sh fetch` reads the published `latest.json`.
-2. `pipeline/icon_wind.py` looks for the newest run whose files for **all** variables (u_10m, v_10m, vmax_10m, t_2m,
-   tot_prec, clct, pmsl) and **all** steps 000–048 exist on opendata.dwd.de. Only if it is newer than the published
-   one, it downloads (≈ 340 MB), decodes the GRIB2 files (ecCodes), turns tot_prec into mm/h and writes
+2. `pipeline/icon_wind.py` looks for the newest run whose files for **all** variables (U_10M, V_10M, VMAX_10M, T_2M,
+   TOT_PREC, CLCT, PMSL) and **all** steps 000–048, plus the cell coordinates CLAT/CLON, exist on opendata.dwd.de
+   (`weather/nwp/v1/m/icon-eu/p/<VAR>/r/<run>/s/PT<step>H00M.grib2`). Only if it is newer than the published one,
+   it downloads (≈ 310 MB), decodes the GRIB2 files (ecCodes), interpolates them linearly from the native ICON
+   triangular grid onto the regular 0.0625° grid (1377 × 657 points, lon −23.5…62.5, lat 29.5…70.5; Delaunay
+   triangulation with SciPy, once per run), turns tot_prec into mm/h and writes
    - `<run>/map/step_000.png … step_048.png`: map texture, every 2nd grid point (689 × 329), R = u, G = v
      (−30…+30 m/s), B = gust (0…40 m/s), row 0 = north;
    - `<run>/tiles/<ty>_<tx>/wind_NNN.png` (same encoding) and `weather_NNN.png` (R = t_2m −40…+45 °C,
@@ -26,7 +29,9 @@ FTP secrets of the environment `live`:
    every file arrived, then switches `latest.json` and deletes all run folders but the new and the previous one. The
    folder's `.htaccess` (CORS, cache headers) is deployed by the app and never touched here.
 
-Any error (missing file, decoding, upload) fails the job and leaves the published data untouched. Per run: about
+Any error (missing file, decoding, upload) fails the job and leaves the published data untouched. If there is nothing
+newer to publish and the published run is more than 12 hours old, the job fails as well (normally the published run is
+at most about 8 hours old) – a sign that the DWD changed its open-data paths or format, as in December 2026. Per run: about
 6,000 files and 110 MB; on the server at most three runs at a time. The job summary logs the volume, file count and
 duration. Byte b of a channel stands for `min + b / 255 · (max − min)`; the details are in the header of
 `pipeline/icon_wind.py` and in `meta.json`.
@@ -50,8 +55,9 @@ public repositories after 60 days without activity; the workflow re-enables itse
 
 ```sh
 pip install -r pipeline/requirements.txt
-python pipeline/icon_wind.py --out build/wind          # full run: ≈ 340 MB download
-python -m unittest discover -s tests -p 'test_*.py'     # pipeline (no network, no ecCodes)
+python pipeline/icon_wind.py --out build/wind          # full run: ≈ 310 MB download
+python pipeline/icon_wind.py --out build/wind --steps 3 # quick check: steps 0–3 only, ≈ 25 MB
+python -m unittest discover -s tests -p 'test_*.py'     # pipeline (no network, no ecCodes; needs SciPy)
 bash tests/ftp_wind.test.sh                             # upload script (dry run, no server)
 ```
 
@@ -59,5 +65,5 @@ Copy `build/wind/*` to `public/wind/` of the app to try it there (without a conf
 
 ## Data source
 
-Deutscher Wetterdienst (DWD), ICON-EU, [opendata.dwd.de](https://opendata.dwd.de/weather/nwp/icon-eu/grib/),
+Deutscher Wetterdienst (DWD), ICON-EU, [opendata.dwd.de](https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p/),
 licence [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The app shows the attribution from `meta.json`.

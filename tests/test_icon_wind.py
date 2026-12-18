@@ -1,4 +1,4 @@
-"""Unit tests for pipeline/icon_wind.py (no network, no ecCodes). Run: python -m unittest discover -s tests -p 'test_*.py'"""
+"""Unit tests for pipeline/icon_wind.py (no network, no ecCodes; SciPy for the interpolation). Run: python -m unittest discover -s tests -p 'test_*.py'"""
 
 import io
 import json
@@ -68,59 +68,68 @@ class Precipitation(unittest.TestCase):
 # ---------------------------------------------------------------------------------------------- fakes
 
 
+URL_RE = re.compile(r'/p/(\w+)/r/(\d{4})-(\d\d)-(\d\d)T(\d\d)%3A00/s/(?:PT(\d{3})H00M\.grib2)?$')
+
+
+def parse_url(url: str) -> tuple[str, str, int | None]:
+    """(parameter, run YYYYMMDDHH, step or None for a folder) of a DWD URL."""
+    m = URL_RE.search(url)
+    if not m:
+        raise AssertionError(f'unexpected url {url}')
+    return m[1], ''.join(m.group(2, 3, 4, 5)), None if m[6] is None else int(m[6])
+
+
 def listing_for(runs: dict[datetime, int], missing: set[tuple[str, int]] = frozenset()):
     """Fake DWD listing: each run has steps 0..max_step for all variables, minus (var, step) in `missing`."""
 
     def listing(url: str) -> set[str]:
-        hh, directory = re.search(r'/(\d\d)/(\w+)/$', url).groups()
-        names = set()
-        for run, last in runs.items():
-            if f'{run.hour:02d}' != hh:
-                continue
-            for s in range(last + 1):
-                if (directory, s) not in missing:
-                    names.add(iw.FILE_TEMPLATE.format(run=iw.run_name(run), step=s, var=directory.upper()))
-        return names
+        param, name, _ = parse_url(url)
+        last = {iw.run_name(r): s for r, s in runs.items()}.get(name)
+        if last is None:
+            return set()
+        if param in ('CLAT', 'CLON', 'FR_LAND'):
+            return {iw.CONSTANT_FILE}
+        return {iw.FILE_TEMPLATE.format(step=s) for s in range(last + 1) if (param, s) not in missing}
 
     return listing
 
 
-GRID = iw.Grid(west=0.0, north=10.0, dlon=0.5, dlat=0.5, width=300, height=200)  # tiles 3 × 2 at size 128
+GRID = iw.Grid(west=0.0, north=60.0, dlon=0.05, dlat=0.05, width=300, height=200)  # tiles 3 × 2 at size 128
+LAT, LON = (a.ravel() for a in iw.grid_points(GRID))  # fake ICON cells: the target points themselves (exact)
 
 
 def fake_fetch(url: str) -> bytes:
-    m = re.search(r'_(\d{10})_(\d{3})_(\w+)\.grib2\.bz2$', url)
-    if m:
-        return json.dumps({'run': m[1], 'step': int(m[2]), 'var': m[3]}).encode()
-    if 'FR_LAND' in url:
-        return json.dumps({'land': True}).encode()
-    raise iw.PipelineError(f'unexpected url {url}')
+    param, name, step = parse_url(url)
+    return json.dumps({'run': name, 'step': step, 'var': param}).encode()
 
 
-def fake_decoder(fail: tuple[str, int] | None = None, wrong_step: tuple[str, int] | None = None):
+def fake_decoder(fail: tuple[str, int] | None = None, wrong_step: tuple[str, int] | None = None, other_grid: str | None = None):
     """Fields with known values: u = 3, v = −4, gust = 7, t = 15 °C, precipitation 0.5 mm per hour, …"""
 
     def decode(blob: bytes) -> iw.Field:
         d = json.loads(blob)
-        if d.get('land'):
+        var, step = d['var'], d['step']
+        grid = 'other' if var == other_grid else 'icon-eu'
+        if var in ('CLAT', 'CLON'):
+            return iw.Field(LAT if var == 'CLAT' else LON, grid, d['run'], 0)
+        if var == 'FR_LAND':
             land = np.zeros((GRID.height, GRID.width))
             land[150:, 0:100] = 1  # land only in the lower-left tile 1_0 …
             land[10, 200] = 0.2  # … and one island point in tile 0_1
-            return iw.Field(land, GRID, NAME, 0)
-        var, step = d['var'].lower(), d['step']
+            return iw.Field(land.ravel(), grid, d['run'], 0)
         if fail == (var, step):
             raise RuntimeError('ECCODES ERROR: corrupt message')
         values = {
-            'u_10m': 3.0,
-            'v_10m': -4.0,
-            'vmax_10m': 7.0,
-            't_2m': 288.15,
-            'tot_prec': 0.5 * step,
-            'clct': 40.0,
-            'pmsl': 101300.0,
+            'U_10M': 3.0,
+            'V_10M': -4.0,
+            'VMAX_10M': 7.0,
+            'T_2M': 288.15,
+            'TOT_PREC': 0.5 * step,
+            'CLCT': 40.0,
+            'PMSL': 101300.0,
         }[var]
         reported = step + 1 if wrong_step == (var, step) else step
-        return iw.Field(np.full((GRID.height, GRID.width), values), GRID, d['run'], reported)
+        return iw.Field(np.full(LAT.size, values), grid, d['run'], reported)
 
     return decode
 
@@ -137,13 +146,22 @@ class RunSelection(unittest.TestCase):
 
     def test_partial_newest_run_is_skipped(self):
         r06, r03 = iw.candidate_runs(self.NOW, 2)
-        listing = listing_for({r06: 48, r03: 48}, missing={('vmax_10m', 48)})  # missing in both hours' dirs …
-        listing_ok03 = listing_for({r06: 48, r03: 48}, missing=set())
+        partial, full = listing_for({r06: 48}, missing={('VMAX_10M', 48)}), listing_for({r03: 48})
+        listing = lambda url: partial(url) | full(url)  # noqa: E731
+        self.assertFalse(iw.run_complete(r06, listing))
+        self.assertEqual(iw.select_run([r06, r03], listing, None), r03)
 
-        def mixed(url):  # … but only the 06 run is really incomplete
-            return listing(url) if '/06/' in url else listing_ok03(url)
+    def test_run_without_grid_coordinates_is_skipped(self):
+        r06, r03 = iw.candidate_runs(self.NOW, 2)
+        full = listing_for({r06: 48, r03: 48})
+        listing = lambda url: set() if '/CLON/' in url and '06%3A00' in url else full(url)  # noqa: E731
+        self.assertEqual(iw.select_run([r06, r03], listing, None), r03)
 
-        self.assertEqual(iw.select_run([r06, r03], mixed, None), r03)
+    def test_urls(self):
+        self.assertEqual(
+            iw.file_url('U_10M', datetime(2026, 12, 18, 15, tzinfo=timezone.utc), 7),
+            'https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p/U_10M/r/2026-12-18T15%3A00/s/PT007H00M.grib2',
+        )
 
     def test_run_with_too_few_steps_is_skipped(self):
         r06, r03 = iw.candidate_runs(self.NOW, 2)
@@ -170,17 +188,50 @@ class RunSelection(unittest.TestCase):
             p.write_text('not json')
             self.assertEqual(iw.published_runs(p), (None, None))
 
+    def test_outdated_published_run_fails(self):
+        iw.check_published_age('2026101200', self.NOW)  # 7.7 h: normal
+        with self.assertRaisesRegex(iw.PipelineError, '14 h old'):
+            iw.check_published_age('2026101118', self.NOW)  # 13.7 h
+        with self.assertRaisesRegex(iw.PipelineError, 'nothing published'):
+            iw.check_published_age(None, self.NOW)
+
+
+class Remap(unittest.TestCase):
+    def test_linear_fields_are_reproduced_from_scattered_points(self):
+        rng = np.random.default_rng(3)
+        grid = iw.Grid(west=5.0, north=55.0, dlon=0.1, dlat=0.1, width=40, height=30)
+        lat = np.concatenate([rng.uniform(51.5, 55.5, 3000), [51.5, 51.5, 55.5, 55.5]])
+        lon = np.concatenate([rng.uniform(4.5, 9.5, 3000), [4.5, 9.5, 4.5, 9.5]])
+        remap = iw.build_remap(lat, lon, grid)
+        glat, glon = iw.grid_points(grid)
+        f = lambda la, lo: 2.0 * lo * np.cos(np.radians(la)) - 3.0 * la + 1  # linear in the triangulation plane  # noqa: E731
+        np.testing.assert_allclose(remap.apply(f(lat, lon)), f(glat, glon), atol=1e-6)
+        self.assertTrue(np.allclose(remap.weights.sum(axis=1), 1.0))
+
+    def test_points_outside_take_the_nearest_cell(self):
+        grid = iw.Grid(west=0.0, north=2.0, dlon=1.0, dlat=1.0, width=4, height=3)  # lon 0…3, lat 0…2
+        lat, lon = np.array([0.0, 0.0, 1.0, 1.0]), np.array([0.0, 1.0, 0.0, 1.0])  # covers only lon 0…1, lat 0…1
+        out = iw.build_remap(lat, lon, grid).apply(np.array([1.0, 2.0, 3.0, 4.0]))
+        self.assertEqual(out[1, 0], 3.0)  # lat 1, lon 0: a cell itself
+        self.assertEqual(out[0, 3], 4.0)  # lat 2, lon 3: outside → nearest (lat 1, lon 1)
+        self.assertEqual(out[2, 3], 2.0)  # lat 0, lon 3 → (lat 0, lon 1)
+
+    def test_field_of_another_size_is_rejected(self):
+        remap = iw.build_remap(np.array([0.0, 0.0, 1.0]), np.array([0.0, 1.0, 0.0]), iw.Grid(0, 0, 1, 1, 1, 1))
+        with self.assertRaises(iw.PipelineError):
+            remap.apply(np.zeros(4))
+
 
 class Build(unittest.TestCase):
     def build(self, out: Path, **kw):
-        return iw.build_run(RUN, out, previous='2026101121', fetch=fake_fetch, max_step=3, workers=2, **kw)
+        return iw.build_run(RUN, out, previous='2026101121', fetch=fake_fetch, grid=GRID, max_step=3, workers=2, **kw)
 
     def test_failed_decoding_never_publishes(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             (out / 'latest.json').write_text('{"run": "2026101121"}')
             with self.assertRaises(iw.PipelineError):
-                self.build(out, decoder=fake_decoder(fail=('pmsl', 2)))
+                self.build(out, decoder=fake_decoder(fail=('PMSL', 2)))
             self.assertEqual(json.loads((out / 'latest.json').read_text())['run'], '2026101121', 'latest.json untouched')
             self.assertEqual(sorted(p.name for p in out.iterdir()), ['latest.json'], 'no partial run folder left')
 
@@ -188,19 +239,43 @@ class Build(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             with self.assertRaisesRegex(iw.PipelineError, 'contains run'):
-                self.build(out, decoder=fake_decoder(wrong_step=('u_10m', 1)))
+                self.build(out, decoder=fake_decoder(wrong_step=('U_10M', 1)))
             self.assertFalse((out / 'latest.json').exists())
+
+    def test_field_on_another_grid_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(iw.PipelineError, 'grid differs'):
+                self.build(Path(tmp), decoder=fake_decoder(other_grid='CLCT'))
+
+    def test_missing_grid_coordinates_never_publish(self):
+        def fetch(url):
+            if '/CLAT/' in url:
+                raise iw.PipelineError(f'not found: {url}')
+            return fake_fetch(url)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(iw.PipelineError, 'CLAT'):
+                iw.build_run(RUN, Path(tmp), fetch=fetch, decoder=fake_decoder(), grid=GRID, max_step=3, workers=2)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_land_mask_on_another_grid_keeps_all_tiles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            self.build(out, decoder=fake_decoder(other_grid='FR_LAND'))
+            meta = json.loads((out / NAME / 'meta.json').read_text())
+            self.assertEqual(len(meta['tiles']['index']), 6)
+            self.assertFalse(meta['tiles']['landOnly'])
 
     def test_missing_file_never_publishes(self):
         def fetch(url):
-            if url.endswith('_002_CLCT.grib2.bz2'):
+            if '/CLCT/' in url and url.endswith('/PT002H00M.grib2'):
                 raise iw.PipelineError(f'not found: {url}')
             return fake_fetch(url)
 
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             with self.assertRaises(iw.PipelineError):
-                iw.build_run(RUN, out, fetch=fetch, decoder=fake_decoder(), max_step=3, workers=2)
+                iw.build_run(RUN, out, fetch=fetch, decoder=fake_decoder(), grid=GRID, max_step=3, workers=2)
             self.assertEqual(list(out.iterdir()), [])
 
     def test_successful_build(self):
@@ -211,7 +286,7 @@ class Build(unittest.TestCase):
             self.assertEqual(latest, {**latest, 'run': NAME, 'meta': f'{NAME}/meta.json', 'previous': '2026101121', 'runTime': '2026-10-12T00:00:00Z'})
             meta = json.loads((out / NAME / 'meta.json').read_text())
             self.assertEqual(sorted(meta['tiles']['index']), ['0_1', '1_0'], 'tiles without land are skipped')
-            self.assertEqual(meta['tiles']['index']['1_0'], {'x0': 0, 'y0': 128, 'width': 128, 'height': 72, 'west': 0.0, 'east': 63.5, 'north': -54.0, 'south': -89.5})
+            self.assertEqual(meta['tiles']['index']['1_0'], {'x0': 0, 'y0': 128, 'width': 128, 'height': 72, 'west': 0.0, 'east': 6.35, 'north': 53.6, 'south': 50.05})
             self.assertEqual((meta['map']['width'], meta['map']['height']), (150, 100))
             self.assertEqual([s['time'] for s in meta['steps']], ['2026-10-12T00:00:00Z', '2026-10-12T01:00:00Z', '2026-10-12T02:00:00Z', '2026-10-12T03:00:00Z'])
             self.assertEqual(stats.written_files, 4 * (1 + 2 * 2) + 1)
