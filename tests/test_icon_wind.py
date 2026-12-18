@@ -307,6 +307,146 @@ class Build(unittest.TestCase):
             self.assertAlmostEqual(iw.decode(w2[0, 0, 3], 950, 1050), 1013.0, delta=0.5)
 
 
+# ---------------------------------------------------------------------------------------------- ICON global edge
+
+AREA = iw.Grid(west=-1.0, north=61.0, dlon=0.05, dlat=0.05, width=320, height=220)  # GRID from x0 = y0 = 20
+GLAT, GLON = (a.ravel() for a in np.meshgrid(np.arange(45.0, 66.01, 0.1), np.arange(-6.0, 20.01, 0.1), indexing='ij'))
+
+
+def global_fetch(url: str) -> bytes:
+    param, name, step = parse_url(url)
+    return json.dumps({'run': name, 'step': step, 'var': param, 'global': '/m/icon/p/' in url}).encode()
+
+
+def global_decoder(blob: bytes) -> iw.Field:
+    """ICON-EU as fake_decoder; ICON global on a 0.1° lattice: u = 5, v = 2, gust = 9, t = 5 °C, 1 mm per hour, …"""
+    d = json.loads(blob)
+    if not d['global']:
+        return fake_decoder()(blob)
+    var, step = d['var'], d['step']
+    if var in ('CLAT', 'CLON', 'FR_LAND'):
+        values = {'CLAT': GLAT, 'CLON': GLON, 'FR_LAND': (GLAT > 60.5).astype(float)}[var]
+        return iw.Field(values, 'icon', d['run'], 0)
+    if var == 'VMAX_10M' and step == 0:
+        raise AssertionError('ICON global has no gust at step 0')
+    value = {'U_10M': 5.0, 'V_10M': 2.0, 'VMAX_10M': 9.0, 'T_2M': 278.15, 'TOT_PREC': 1.0 * step, 'CLCT': 80.0, 'PMSL': 100000.0}[var]
+    return iw.Field(np.full(GLAT.shape, value), 'icon', d['run'], step)
+
+
+class GlobalEdge(unittest.TestCase):
+    def build(self, out: Path, fetch=global_fetch):
+        return iw.build_run(RUN, out, fetch=fetch, decoder=global_decoder, grid=GRID, global_run=(RUN, 0), area=AREA, blend=4, max_step=3, workers=2)
+
+    def test_area_holds_icon_eu_on_its_points(self):
+        eu = iw.TARGET_GRID
+        self.assertEqual((iw.AREA.east, iw.AREA.south), (eu.east, eu.south))
+        self.assertLessEqual(iw.AREA.west, -24.6, 'all of Iceland')
+        self.assertGreaterEqual(iw.AREA.north, 71.2, 'North Cape')
+        self.assertEqual(((eu.west - iw.AREA.west) / 0.0625, (iw.AREA.north - eu.north) / 0.0625), (104.0, 72.0))
+
+    def test_eu_weights_fade_only_towards_the_ring(self):
+        area = iw.Grid(0, 10, 1, 1, 12, 10)
+        w = iw.eu_weights(area, 2, 3, 10, 7, 4)  # ICON-EU reaches the area's east and south edge
+        self.assertEqual(w[:3].max(), 0)
+        self.assertEqual(w[:, :2].max(), 0)
+        np.testing.assert_allclose(w[9, 2:7], [0, 0.25, 0.5, 0.75, 1])  # from the west edge inwards
+        np.testing.assert_allclose(w[3:8, 11], [0, 0.25, 0.5, 0.75, 1])  # from the north edge downwards
+        self.assertEqual(w[9, 11], 1, 'no fading at the area edge')
+
+    def test_composite_interpolates_and_blends(self):
+        comp = iw.composite(AREA, GRID, GLAT, GLON, blend=4)
+        self.assertEqual((comp.x0, comp.y0), (20, 20))
+        np.testing.assert_allclose(comp.interpolate(np.full(GLAT.shape, 5.0)), 5.0)
+        ty, tx = np.divmod(comp.targets, AREA.width)
+        f = lambda la, lo: 2.0 * lo * np.cos(np.radians(la)) - 3.0 * la  # linear in the triangulation plane  # noqa: E731
+        np.testing.assert_allclose(comp.interpolate(f(GLAT, GLON)), f(AREA.north - ty * AREA.dlat, AREA.west + tx * AREA.dlon), atol=1e-6)
+        out = comp.compose(np.full((GRID.height, GRID.width), 3.0), comp.interpolate(np.full(GLAT.shape, 5.0)))
+        self.assertEqual(out.shape, (AREA.height, AREA.width))
+        self.assertAlmostEqual(out[0, 0], 5.0)
+        np.testing.assert_allclose(out[100, 18:26], [5, 5, 5, 4.5, 4, 3.5, 3, 3])
+        self.assertEqual(out[219, 319], 3.0)
+        with self.assertRaises(iw.PipelineError):
+            comp.interpolate(np.zeros(5))
+
+    def test_misaligned_icon_eu_is_rejected(self):
+        with self.assertRaisesRegex(iw.PipelineError, 'does not lie'):
+            iw.composite(AREA, iw.Grid(0.025, 60.0, 0.05, 0.05, 300, 200), GLAT, GLON)
+        with self.assertRaisesRegex(iw.PipelineError, 'does not lie'):
+            iw.composite(AREA, iw.Grid(0.0, 60.0, 0.05, 0.05, 400, 200), GLAT, GLON)
+
+    def test_global_candidates_and_files(self):
+        runs = iw.global_candidates(datetime(2026, 10, 12, 9, tzinfo=timezone.utc))
+        self.assertEqual([(iw.run_name(g), o) for g, o in runs], [('2026101206', 3), ('2026101200', 9), ('2026101118', 15)])
+        files = iw.global_files(0, 3)
+        self.assertEqual(files['VMAX_10M'], [iw.FILE_TEMPLATE.format(step=s) for s in (1, 2, 3)])
+        self.assertEqual(len(files['U_10M']), 4)
+        self.assertEqual(files['FR_LAND'], [iw.CONSTANT_FILE])
+        self.assertEqual(
+            iw.file_url('U_10M', RUN, 7, iw.GLOBAL_BASE_URL),
+            'https://opendata.dwd.de/weather/nwp/v1/m/icon/p/U_10M/r/2026-10-12T00%3A00/s/PT007H00M.grib2',
+        )
+
+    def test_select_global_takes_the_newest_complete_run(self):
+        r06 = datetime(2026, 10, 12, 6, tzinfo=timezone.utc)
+        r00 = datetime(2026, 10, 12, 0, tzinfo=timezone.utc)
+
+        def listing(available: dict[datetime, int]):
+            def names(url: str) -> set[str]:
+                self.assertIn('/m/icon/p/', url)
+                param, name, _ = parse_url(url)
+                offset = {iw.run_name(r): o for r, o in available.items()}.get(name)
+                return set() if offset is None else set(iw.global_files(offset, 4).get(param, []))
+
+            return names
+
+        self.assertEqual(iw.select_global(r06, listing({r06: 0, r00: 6}), 4), (r06, 0))
+        self.assertEqual(iw.select_global(r06, listing({r00: 6}), 4), (r00, 6))
+        self.assertIsNone(iw.select_global(r06, listing({}), 4))
+
+    def test_build_with_edge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            self.build(out)
+            meta = json.loads((out / NAME / 'meta.json').read_text())
+            self.assertEqual(meta['grid'], {**meta['grid'], 'width': 320, 'height': 220, 'west': -1.0, 'north': 61.0})
+            self.assertEqual((meta['map']['width'], meta['map']['height']), (160, 110))
+            self.assertEqual(meta['model'], 'ICON-EU + ICON')
+            self.assertIn('ICON-EU und ICON', meta['attribution']['de'])
+            self.assertEqual(meta['sources']['ICON'], {**meta['sources']['ICON'], 'run': NAME, 'stepOffset': 0, 'blend': 4})
+            self.assertEqual(meta['sources']['ICON-EU']['west'], 0.0)
+            # land: the ICON-EU tiles moved by (20, 20) points, plus the ICON global land north of 60.5° N (rows 0…9)
+            self.assertIn('0_0', meta['tiles']['index'])
+            self.assertEqual(meta['tiles']['index']['0_0']['north'], 61.0)
+
+            r = meta['encoding']['ranges']
+            m = np.asarray(Image.open(out / NAME / 'map' / 'step_002.png'))
+            self.assertEqual(m.shape, (110, 160, 3))
+            u = lambda y, x: iw.decode(m[y, x, 0], r['u']['min'], r['u']['max'])  # noqa: E731
+            self.assertAlmostEqual(u(2, 2), 5.0, delta=0.3, msg='ring: ICON global')
+            self.assertAlmostEqual(u(60, 60), 3.0, delta=0.3, msg='inside: ICON-EU')
+            self.assertAlmostEqual(u(60, 11), 4.0, delta=0.3, msg='half way into the fade (point 22 of the area)')
+
+            g0 = np.asarray(Image.open(out / NAME / 'tiles' / '0_0' / 'wind_000.png'))
+            self.assertAlmostEqual(iw.decode(g0[0, 0, 2], 0, 40), 9.0, delta=0.3, msg='gust of step 1 at step 0')
+            w2 = np.asarray(Image.open(out / NAME / 'tiles' / '0_0' / 'weather_002.png'))
+            self.assertAlmostEqual(iw.decode(w2[0, 0, 0], -40, 45), 5.0, delta=0.5)
+            self.assertAlmostEqual(iw.decode(w2[0, 0, 1], 0, 20), 1.0, delta=0.1, msg='ICON global mm/h, not accumulated')
+            self.assertAlmostEqual(iw.decode(w2[0, 0, 3], 950, 1050), 1000.0, delta=0.5)
+
+    def test_global_file_of_another_run_is_rejected(self):
+        def fetch(url):
+            d = json.loads(global_fetch(url))
+            if d['global'] and d['step'] == 2:
+                d['run'] = '2026101118'
+            return json.dumps(d).encode()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            with self.assertRaisesRegex(iw.PipelineError, 'ICON .* file contains run 2026101118'):
+                self.build(out, fetch)
+            self.assertEqual(list(out.iterdir()), [])
+
+
 class TileLookup(unittest.TestCase):
     META = {
         'grid': {'west': -23.5, 'north': 70.5, 'dlon': 0.0625, 'dlat': 0.0625, 'width': 1377, 'height': 657},

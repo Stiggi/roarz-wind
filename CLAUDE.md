@@ -6,8 +6,8 @@
 
 ## Zweck
 
-Winddaten (DWD ICON-EU) für die Windebene der App roarz (eigenes, privates Repository `Stiggi/roarz`). Dieses Repo ist
-**öffentlich**, damit die GitHub-Runner keine Actions-Minuten kosten. Die Daten liegen in `public/wind/` des
+Winddaten (DWD ICON-EU, am Rand ICON global) für die Windebene der App roarz (eigenes, privates Repository
+`Stiggi/roarz`). Dieses Repo ist **öffentlich**, damit die GitHub-Runner keine Actions-Minuten kosten. Die Daten liegen in `public/wind/` des
 Live-Webspace; www.roarz.net liest `wind/`, dev.roarz.net `https://www.roarz.net/wind/` per CORS. Hochgeladen wird mit
 einem eigenen FTP-Zugang, der nur diesen Ordner erreicht (bei Webgo an die Subdomain `wind.roarz.net` gebunden, die
 dorthin zeigt; die App nutzt die Subdomain nicht).
@@ -37,6 +37,10 @@ dorthin zeigt; die App nutzt die Subdomain nicht).
   Quelle: `opendata.dwd.de/weather/nwp/v1/m/icon-eu/p/` (natives ICON-Dreiecksgitter, seit Dezember 2026); die Pipeline
   interpoliert linear (Delaunay über CLAT/CLON) auf das reguläre 0,0625°-Gitter, das Ausgabeformat blieb gleich.
   Ist der veröffentlichte Lauf älter als 12 h und nichts Neueres da, schlägt der Job fehl (`MAX_PUBLISHED_AGE_H`).
+- Gebiet `AREA` (lon −30…62,5, lat 29,5…75, ganz Island und Nordkap): ICON-EU auf `TARGET_GRID`, außerhalb ICON global
+  (`opendata.dwd.de/weather/nwp/v1/m/icon/p/`, ebenfalls linear über Delaunay), über `BLEND` Punkte am West-/Nordrand
+  von ICON-EU übergeblendet. ICON global: derselbe oder ein früherer vollständiger Lauf (Schritte verschoben); fehlt er,
+  wird nur das ICON-EU-Gebiet veröffentlicht (Warnung im Job). Die App liest die Grenzen aus `meta.json` (`grid`).
 - `.github/scripts/ftp-wind.sh`: Laufordner hochladen → Vollständigkeit prüfen → `latest.json` zuletzt umschalten →
   alle Läufe außer dem neuen und dem vorherigen löschen. Das Löschen erledigt der Server (`POST` auf den Endpunkt der
   App, `WIND_CLEANUP_URL`/Secret `WIND_CLEANUP_TOKEN`, Header `X-Wind-Token`; den Token nie ausgeben); nur wenn das
