@@ -34,10 +34,13 @@ dorthin zeigt; die App nutzt die Subdomain nicht).
   verhindert, dass GitHub den Cron nach 60 Tagen ohne Aktivität abschaltet.
 - `pipeline/icon_wind.py` verarbeitet nur einen Lauf, dessen Dateien für **alle** Variablen und Schritte 000–048
   vorhanden sind, und nur wenn er neuer ist als der veröffentlichte. Fehler → Abbruch vor `latest.json`.
-- Gebiet `AREA` (lon −30…62,5, lat 29,5…75, ganz Island und Nordkap): ICON-EU auf seinen eigenen Punkten, außerhalb
-  ICON global (Dreiecksgitter, IDW der 4 nächsten Zellen), über `BLEND` Punkte am West-/Nordrand von ICON-EU
-  übergeblendet. ICON global: derselbe oder ein früherer vollständiger Lauf (Schritte verschoben); fehlt er, wird nur
-  das ICON-EU-Gebiet veröffentlicht (Warnung im Job). Die App liest die Grenzen aus `meta.json` (`grid`).
+  Quelle: `opendata.dwd.de/weather/nwp/v1/m/icon-eu/p/` (natives ICON-Dreiecksgitter, seit Dezember 2026); die Pipeline
+  interpoliert linear (Delaunay über CLAT/CLON) auf das reguläre 0,0625°-Gitter, das Ausgabeformat blieb gleich.
+  Ist der veröffentlichte Lauf älter als 12 h und nichts Neueres da, schlägt der Job fehl (`MAX_PUBLISHED_AGE_H`).
+- Gebiet `AREA` (lon −30…62,5, lat 29,5…75, ganz Island und Nordkap): ICON-EU auf `TARGET_GRID`, außerhalb ICON global
+  (`opendata.dwd.de/weather/nwp/v1/m/icon/p/`, ebenfalls linear über Delaunay), über `BLEND` Punkte am West-/Nordrand
+  von ICON-EU übergeblendet. ICON global: derselbe oder ein früherer vollständiger Lauf (Schritte verschoben); fehlt er,
+  wird nur das ICON-EU-Gebiet veröffentlicht (Warnung im Job). Die App liest die Grenzen aus `meta.json` (`grid`).
 - `.github/scripts/ftp-wind.sh`: Laufordner hochladen → Vollständigkeit prüfen → `latest.json` zuletzt umschalten →
   alle Läufe außer dem neuen und dem vorherigen löschen. Die `.htaccess` des Ordners (CORS, Cache-Header) gehört der
   App und wird nie angefasst. Verbindung/Settings in `ftp-common.sh` (Kopie aus roarz).

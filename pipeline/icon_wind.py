@@ -4,17 +4,19 @@
 Runs in GitHub Actions (.github/workflows/wind.yml); .github/scripts/ftp-wind.sh uploads the result. The roarz app
 (public/js/wind/ in the app repository) decodes it – keep both sides in step when the format changes.
 
-Source: https://opendata.dwd.de/weather/nwp/icon-eu/grib/{HH}/{var}/
-        icon-eu_europe_regular-lat-lon_single-level_{YYYYMMDDHH}_{step:03d}_{VAR}.grib2.bz2
-        (regular 0.0625° grid, 1377 × 657 points, lon −23.5…62.5, lat 29.5…70.5; CCSDS-packed GRIB2)
-        https://opendata.dwd.de/weather/nwp/icon/grib/{HH}/{var}/
-        icon_global_icosahedral_single-level_{YYYYMMDDHH}_{step:03d}_{VAR}.grib2.bz2
-        (ICON global, triangular grid of about 13 km, 2,949,120 cells; their centres in …_time-invariant_…_CLAT/CLON)
+Source: https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p/{VAR}/r/{YYYY-MM-DDTHH:MM}/s/PT{step:03d}H00M.grib2
+        (since December 2026; CCSDS-packed GRIB2 on the native ICON triangular grid, about 770,000 cells; the cell
+        centres come from CLAT/CLON of the same run, the land fraction from FR_LAND)
+        https://opendata.dwd.de/weather/nwp/v1/m/icon/p/… (ICON global, same layout, about 13 km, 2,949,120 cells)
 
-Area (AREA): lon −30…62.5, lat 29.5…75 on the 0.0625° points of ICON-EU – all of Iceland and the North Cape, which lie
-beyond ICON-EU. ICON global fills the ring outside ICON-EU (inverse distance weighting of the 4 nearest cells) and
-fades into ICON-EU over BLEND grid points inside its west and north edge. Without a complete ICON global run the run is
-published with the ICON-EU area only (meta.json always carries the grid).
+Every field is interpolated linearly (Delaunay triangulation of the cell centres, barycentric weights computed once
+per run) onto the regular grid the app expects: 0.0625°, 1377 × 657 points, lon −23.5…62.5, lat 29.5…70.5 (TARGET_GRID,
+the grid of DWD's former regular lat-lon files – the output format did not change).
+
+Area (AREA): lon −30…62.5, lat 29.5…75 on the same 0.0625° points – all of Iceland and the North Cape, which lie beyond
+TARGET_GRID. ICON global fills what lies outside TARGET_GRID (linear interpolation as above) and fades into ICON-EU
+over BLEND grid points inside its west and north edge. ICON global: the same or an earlier complete run, steps shifted
+by the difference. Without one, the run is published on TARGET_GRID alone (meta.json always carries the grid).
 
 Output (one folder per model run):
   {out}/{run}/map/step_000.png … step_048.png     map texture, downsampled: R = u, G = v, B = gust
@@ -26,10 +28,10 @@ Output (one folder per model run):
 Byte b of a channel stands for  min + b / 255 · (max − min)  (ranges in ENCODING, also in meta.json). Row 0 is
 the northernmost row. Tiles without any land point (DWD land fraction FR_LAND) are left out.
 
-Rules: only a run whose files for ALL variables and ALL steps exist is processed (ICON global: the same or an earlier
-run, steps shifted by the difference); a newer run is published,
+Rules: only a run whose files for ALL variables and ALL steps exist is processed; a newer run is published,
 otherwise nothing happens (the published data stays as it is). Any download or decoding error aborts the run with
-a non-zero exit code before latest.json is written.
+a non-zero exit code before latest.json is written. If there is nothing newer to publish and the published run is
+older than MAX_PUBLISHED_AGE_H, the script fails too, so that a changed source does not go unnoticed.
 
 Usage: python pipeline/icon_wind.py --out build/wind [--published latest.json] [--run YYYYMMDDHH]
 """
@@ -37,7 +39,6 @@ Usage: python pipeline/icon_wind.py --out build/wind [--published latest.json] [
 from __future__ import annotations
 
 import argparse
-import bz2
 import io
 import json
 import math
@@ -45,9 +46,9 @@ import os
 import re
 import shutil
 import sys
-import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -57,32 +58,29 @@ from typing import Callable, Iterable
 
 import numpy as np
 
-BASE_URL = 'https://opendata.dwd.de/weather/nwp/icon-eu/grib'
-FILE_TEMPLATE = 'icon-eu_europe_regular-lat-lon_single-level_{run}_{step:03d}_{var}.grib2.bz2'
-LAND_TEMPLATE = 'icon-eu_europe_regular-lat-lon_time-invariant_{run}_FR_LAND.grib2.bz2'
-GLOBAL_BASE_URL = 'https://opendata.dwd.de/weather/nwp/icon/grib'
-GLOBAL_TEMPLATE = 'icon_global_icosahedral_single-level_{run}_{step:03d}_{var}.grib2.bz2'
-GLOBAL_CONST_TEMPLATE = 'icon_global_icosahedral_time-invariant_{run}_{var}.grib2.bz2'
-GLOBAL_CONST = ('clat', 'clon', 'fr_land')  # cell centres (degrees) and land fraction
+BASE_URL = 'https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p'
+FILE_TEMPLATE = 'PT{step:03d}H00M.grib2'
+CONSTANT_FILE = FILE_TEMPLATE.format(step=0)  # time-invariant fields (CLAT, CLON, FR_LAND) exist as step 0 of each run
+GLOBAL_BASE_URL = 'https://opendata.dwd.de/weather/nwp/v1/m/icon/p'  # ICON global, same layout as BASE_URL
 
-# DWD directory name → our name. Map + stands: u, v, gust. Stands only: the rest.
+# DWD parameter name → our name. Map + stands: u, v, gust. Stands only: the rest.
 VARIABLES = {
-    'u_10m': 'u',
-    'v_10m': 'v',
-    'vmax_10m': 'gust',
-    't_2m': 't2m',
-    'tot_prec': 'tot_prec',
-    'clct': 'clct',
-    'pmsl': 'pmsl',
+    'U_10M': 'u',
+    'V_10M': 'v',
+    'VMAX_10M': 'gust',
+    'T_2M': 't2m',
+    'TOT_PREC': 'tot_prec',
+    'CLCT': 'clct',
+    'PMSL': 'pmsl',
 }
 
 MAX_STEP = 48  # hourly steps 0…48
-RUN_INTERVAL_H = 3  # ICON-EU runs at 00, 03, …, 21 UTC (03, 09, 15, 21 end before step 48 and are skipped)
+RUN_INTERVAL_H = 3  # ICON-EU runs at 00, 03, …, 21 UTC
 LOOKBACK_RUNS = 8  # DWD keeps about one day of runs
+MAX_PUBLISHED_AGE_H = 12  # nothing newer and the published run older than this → fail (normally at most ≈ 8 h)
 GLOBAL_RUN_INTERVAL_H = 6  # ICON global runs at 00, 06, 12, 18 UTC, hourly steps up to 78
 GLOBAL_LOOKBACK_RUNS = 3
 BLEND = 16  # grid points (1°) inside the ICON-EU edge over which ICON global fades into ICON-EU
-NEIGHBOURS = 4  # ICON global cells per grid point
 DOWNSAMPLE = 2  # map texture: every 2nd grid point
 TILE_SIZE = 128  # stand tiles: grid points per side
 
@@ -199,11 +197,82 @@ class Grid:
         return {'width': self.width, 'height': self.height, 'dlon': self.dlon, 'dlat': self.dlat, **self.bbox(0, 0, self.width, self.height)}
 
 
+TARGET_GRID = Grid(west=-23.5, north=70.5, dlon=0.0625, dlat=0.0625, width=1377, height=657)
+
+
+def grid_points(grid: Grid) -> tuple[np.ndarray, np.ndarray]:
+    """Latitudes and longitudes of all grid points (H × W each, row 0 = north)."""
+    lon = grid.west + grid.dlon * np.arange(grid.width)
+    lat = grid.north - grid.dlat * np.arange(grid.height)
+    glon, glat = np.meshgrid(lon, lat)
+    return glat, glon
+
+
+@dataclass(frozen=True)
+class Remap:
+    """Linear interpolation from scattered source points (ICON cells) onto a regular grid."""
+
+    grid: Grid
+    vertices: np.ndarray  # (H·W, 3) source indices of the enclosing triangle
+    weights: np.ndarray  # (H·W, 3) barycentric weights, summing to 1
+    sources: int  # number of source points the remap was built for
+
+    def apply(self, values: np.ndarray) -> np.ndarray:
+        values = np.asarray(values, dtype=np.float64)
+        if values.shape != (self.sources,):
+            raise PipelineError(f'field has {values.size} points, the grid {self.sources}')
+        out = np.einsum('ij,ij->i', values[self.vertices], self.weights)
+        return out.reshape(self.grid.height, self.grid.width)
+
+
+def plane(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
+    """Roughly equal-area plane (x = lon · cos lat, y = lat) for the triangulation: no long thin triangles in the north."""
+    lat = np.asarray(lat, dtype=np.float64)
+    return np.column_stack([np.asarray(lon, dtype=np.float64).ravel() * np.cos(np.radians(lat.ravel())), lat.ravel()])
+
+
+def barycentric(lat: np.ndarray, lon: np.ndarray, qlat: np.ndarray, qlon: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Source indices (n, 3) and barycentric weights (n, 3) of the points qlat/qlon in the Delaunay triangulation of
+    the source points lat/lon. Points outside the triangulation take the nearest source point."""
+    from scipy.spatial import Delaunay, cKDTree  # lazily: only the build needs SciPy
+
+    lat, lon = np.asarray(lat, dtype=np.float64).ravel(), np.asarray(lon, dtype=np.float64).ravel()
+    if lat.shape != lon.shape or lat.size < 3:
+        raise PipelineError('grid coordinates CLAT/CLON do not match')
+    lon = np.where(lon > 180, lon - 360, lon)
+    tri = Delaunay(plane(lat, lon))
+    q = plane(qlat, qlon)
+    simplex = tri.find_simplex(q)
+    inside = simplex >= 0
+    t = tri.transform[simplex[inside]]
+    b = np.einsum('nij,nj->ni', t[:, :2], q[inside] - t[:, 2])
+    vertices = np.zeros((q.shape[0], 3), dtype=np.int64)
+    weights = np.zeros((q.shape[0], 3), dtype=np.float64)
+    vertices[inside] = tri.simplices[simplex[inside]]
+    weights[inside] = np.column_stack([b, 1.0 - b.sum(axis=1)])
+    if not inside.all():
+        _, nearest = cKDTree(plane(lat, lon)).query(q[~inside])
+        vertices[~inside] = nearest[:, None]
+        weights[~inside] = (1.0, 0.0, 0.0)
+        print(f'  {int((~inside).sum())} grid points outside the model domain – nearest cell used.')
+    return vertices, np.clip(weights, 0.0, 1.0)
+
+
+def build_remap(lat: np.ndarray, lon: np.ndarray, grid: Grid) -> Remap:
+    """Barycentric weights of every grid point in the Delaunay triangulation of the source points.
+
+    Grid points outside the triangulation (only possible at the edge of the domain) take the nearest source point.
+    """
+    glat, glon = grid_points(grid)
+    vertices, weights = barycentric(lat, lon, glat, glon)
+    return Remap(grid, vertices, weights, np.asarray(lat).size)
+
+
 def downsampled(grid: Grid, factor: int) -> Grid:
     return Grid(grid.west, grid.north, grid.dlon * factor, grid.dlat * factor, (grid.width - 1) // factor + 1, (grid.height - 1) // factor + 1)
 
 
-# Published area: ICON-EU plus a ring of ICON global in the west (Iceland) and north (North Cape), same points.
+# Published area: TARGET_GRID (ICON-EU) plus a ring of ICON global in the west (Iceland) and north (North Cape).
 AREA = Grid(west=-30.0, north=75.0, dlon=0.0625, dlat=0.0625, width=1481, height=729)
 
 
@@ -224,15 +293,10 @@ def eu_weights(area: Grid, x0: int, y0: int, width: int, height: int, blend: int
     return np.where(inside, np.clip(d / blend, 0.0, 1.0), 0.0)
 
 
-def unit_vectors(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
-    la, lo = np.radians(lat), np.radians(lon)
-    return np.column_stack([np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)])
-
-
-@dataclass
+@dataclass(frozen=True)
 class Composite:
-    """ICON-EU inside `area` (from x0, y0) and ICON global on the points `targets` (flat indices) where the ICON-EU
-    weight is below 1, interpolated from the cells `cells` with the weights `cell_weights` (one row per target)."""
+    """ICON-EU on `eu` inside `area` (from x0, y0) and ICON global on the points `targets` (flat indices) where the
+    ICON-EU weight is below 1, interpolated linearly from the ICON global cells `vertices` with `weights`."""
 
     area: Grid
     eu: Grid
@@ -240,12 +304,16 @@ class Composite:
     y0: int
     targets: np.ndarray
     eu_weight: np.ndarray
-    cells: np.ndarray
-    cell_weights: np.ndarray
+    vertices: np.ndarray
+    weights: np.ndarray
+    sources: int  # number of ICON global cells
 
     def interpolate(self, values: np.ndarray) -> np.ndarray:
         """ICON global field (one value per cell) → values at the targets."""
-        return np.einsum('ij,ij->i', values[self.cells], self.cell_weights)
+        values = np.asarray(values, dtype=np.float64)
+        if values.shape != (self.sources,):
+            raise PipelineError(f'ICON global field has {values.size} points, the grid {self.sources}')
+        return np.einsum('ij,ij->i', values[self.vertices], self.weights)
 
     def compose(self, eu: np.ndarray, ring: np.ndarray) -> np.ndarray:
         """ICON-EU field (eu grid) + interpolated ICON global values (targets) → field of the area."""
@@ -257,10 +325,8 @@ class Composite:
         return out
 
 
-def composite(area: Grid, eu: Grid, clat: np.ndarray, clon: np.ndarray, blend: int = BLEND, k: int = NEIGHBOURS) -> Composite:
-    """Where ICON-EU sits in `area` and which ICON global cells (centres clat/clon, degrees) fill the rest."""
-    from scipy.spatial import cKDTree  # lazily, like ecCodes
-
+def composite(area: Grid, eu: Grid, clat: np.ndarray, clon: np.ndarray, blend: int = BLEND) -> Composite:
+    """Where ICON-EU sits in `area` and how ICON global (cell centres clat/clon, degrees) fills the rest."""
     fx, fy = (eu.west - area.west) / area.dlon, (area.north - eu.north) / area.dlat
     x0, y0 = round(fx), round(fy)
     if (
@@ -277,14 +343,14 @@ def composite(area: Grid, eu: Grid, clat: np.ndarray, clon: np.ndarray, blend: i
     weights = eu_weights(area, x0, y0, eu.width, eu.height, blend)
     targets = np.flatnonzero(weights < 1.0)
     ty, tx = np.divmod(targets, area.width)
-    # Only cells near the area go into the search tree (an ICON global cell is about 0.12° across).
-    near = (clat >= area.south - 2) & (clat <= area.north + 2) & (clon >= area.west - 6) & (clon <= area.east + 6)
-    pool = np.flatnonzero(near)
-    if pool.size < k:
+    clat, clon = np.asarray(clat, dtype=np.float64).ravel(), np.asarray(clon, dtype=np.float64).ravel()
+    lon = np.where(clon > 180, clon - 360, clon)
+    # Only cells near the area go into the triangulation (an ICON global cell is about 0.12° across).
+    pool = np.flatnonzero((clat >= area.south - 2) & (clat <= area.north + 2) & (lon >= area.west - 6) & (lon <= area.east + 6))
+    if pool.size < 3:
         raise PipelineError('ICON global grid does not cover the area')
-    dist, idx = cKDTree(unit_vectors(clat[pool], clon[pool])).query(unit_vectors(area.north - ty * area.dlat, area.west + tx * area.dlon), k=k)
-    inv = 1.0 / np.maximum(dist, 1e-9)
-    return Composite(area, eu, x0, y0, targets, weights.reshape(-1)[targets], pool[idx], inv / inv.sum(axis=1, keepdims=True))
+    vertices, cell_weights = barycentric(clat[pool], lon[pool], area.north - ty * area.dlat, area.west + tx * area.dlon)
+    return Composite(area, eu, x0, y0, targets, weights.reshape(-1)[targets], pool[vertices], cell_weights, clat.size)
 
 
 def tile_id(ty: int, tx: int) -> str:
@@ -336,17 +402,25 @@ def candidate_runs(now: datetime, count: int = LOOKBACK_RUNS) -> list[datetime]:
     return [latest - timedelta(hours=RUN_INTERVAL_H * i) for i in range(count)]
 
 
+def run_dir_url(param: str, run: datetime, base: str = BASE_URL) -> str:
+    """DWD folder of one parameter and run, e.g. …/U_10M/r/2026-12-18T15%3A00/s/"""
+    return f"{base}/{param}/r/{urllib.parse.quote(run.strftime('%Y-%m-%dT%H:%M'), safe='')}/s/"
+
+
+def file_url(param: str, run: datetime, step: int, base: str = BASE_URL) -> str:
+    return run_dir_url(param, run, base) + FILE_TEMPLATE.format(step=step)
+
+
 def required_files(run: datetime, max_step: int = MAX_STEP) -> dict[str, list[str]]:
-    """DWD directory → file names that must all exist for the run."""
-    name = run_name(run)
-    return {d: [FILE_TEMPLATE.format(run=name, step=s, var=d.upper()) for s in range(max_step + 1)] for d in VARIABLES}
+    """DWD parameter → file names that must all exist for the run (CLAT/CLON: the grid, needed for everything)."""
+    files = {p: [FILE_TEMPLATE.format(step=s) for s in range(max_step + 1)] for p in VARIABLES}
+    return {**files, 'CLAT': [CONSTANT_FILE], 'CLON': [CONSTANT_FILE]}
 
 
 def files_complete(label: str, base: str, run: datetime, files: dict[str, list[str]], listing: Callable[[str], set[str]]) -> bool:
-    """True if every directory has all its files. `listing(dir_url)` returns the file names in a DWD directory."""
-    hh = f'{run.hour:02d}'
+    """True if every parameter has all its files. `listing(dir_url)` returns the file names in a DWD directory."""
     for directory, names in files.items():
-        available = listing(f'{base}/{hh}/{directory}/')
+        available = listing(run_dir_url(directory, run, base))
         missing = [f for f in names if f not in available]
         if missing:
             print(f'  {label} {run_name(run)}: {directory} incomplete ({len(missing)} of {len(names)} files missing)')
@@ -355,7 +429,7 @@ def files_complete(label: str, base: str, run: datetime, files: dict[str, list[s
 
 
 def run_complete(run: datetime, listing: Callable[[str], set[str]], max_step: int = MAX_STEP) -> bool:
-    """True if every ICON-EU variable has every step."""
+    """True if every ICON-EU variable has every step (and the grid coordinates exist)."""
     return files_complete('ICON-EU', BASE_URL, run, required_files(run, max_step), listing)
 
 
@@ -366,22 +440,21 @@ def global_candidates(run: datetime, count: int = GLOBAL_LOOKBACK_RUNS) -> list[
     return [(g, int((run - g).total_seconds()) // 3600) for g in runs]
 
 
-def global_step(directory: str, step: int) -> int:
-    """ICON global step file for a step: vmax_10m (gust, maximum of the last hour) has no step 0 – take step 1."""
-    return max(step, 1) if directory == 'vmax_10m' else step
+def global_step(param: str, step: int) -> int:
+    """ICON global file for a step: VMAX_10M (gust, maximum of the last hour) has no step 0 – take step 1."""
+    return max(step, 1) if param == 'VMAX_10M' else step
 
 
-def global_files(run: datetime, offset: int, max_step: int = MAX_STEP) -> dict[str, list[str]]:
-    """DWD directory → ICON global file names needed for steps offset … offset + max_step, plus the grid files."""
-    name = run_name(run)
-    files = {d: sorted({GLOBAL_TEMPLATE.format(run=name, step=global_step(d, offset + s), var=d.upper()) for s in range(max_step + 1)}) for d in VARIABLES}
-    return files | {c: [GLOBAL_CONST_TEMPLATE.format(run=name, var=c.upper())] for c in GLOBAL_CONST}
+def global_files(offset: int, max_step: int = MAX_STEP) -> dict[str, list[str]]:
+    """DWD parameter → ICON global file names needed for steps offset … offset + max_step, plus the grid files."""
+    files = {p: sorted({FILE_TEMPLATE.format(step=global_step(p, offset + s)) for s in range(max_step + 1)}) for p in VARIABLES}
+    return {**files, 'CLAT': [CONSTANT_FILE], 'CLON': [CONSTANT_FILE], 'FR_LAND': [CONSTANT_FILE]}
 
 
 def select_global(run: datetime, listing: Callable[[str], set[str]], max_step: int = MAX_STEP) -> tuple[datetime, int] | None:
     """Newest complete ICON global run for the ICON-EU run `run` as (run, step offset), or None."""
     for g, offset in global_candidates(run):
-        if files_complete('ICON', GLOBAL_BASE_URL, g, global_files(g, offset, max_step), listing):
+        if files_complete('ICON', GLOBAL_BASE_URL, g, global_files(offset, max_step), listing):
             return g, offset
     return None
 
@@ -428,7 +501,7 @@ def dwd_listing(url: str) -> set[str]:
             html = http_get(url).decode('utf-8', 'replace')
         except PipelineError:
             html = ''
-        _listing_cache[url] = set(re.findall(r'href="([^"/?]+\.grib2\.bz2)"', html))
+        _listing_cache[url] = set(re.findall(r'href="([^"/?]+\.grib2)"', html))
     return _listing_cache[url]
 
 
@@ -437,62 +510,39 @@ def dwd_listing(url: str) -> set[str]:
 
 @dataclass
 class Field:
-    values: np.ndarray  # regular lat/lon: north-up (row 0 = north); ICON global: one value per cell; float64
-    grid: Grid | None  # None for ICON global (triangular grid)
+    values: np.ndarray  # one value per ICON cell (1-D, float64)
+    grid: str  # uuidOfHGrid – all fields of a run must be on the grid of CLAT/CLON
     run: str  # YYYYMMDDHH from dataDate/dataTime
     step: int  # end step in hours
 
 
-_eccodes_lock = threading.Lock()  # decoding runs in a thread pool; bz2 in parallel, ecCodes one at a time
-
-
 def decode_grib(data: bytes) -> Field:
-    """Decode one bz2-compressed GRIB2 message (ICON-EU regular lat/lon or ICON global triangular grid) with ecCodes."""
+    """Decode one GRIB2 message on the native ICON grid (unstructured_grid) with ecCodes."""
     import eccodes  # lazily: the unit tests do not need ecCodes
 
     try:
-        raw = bz2.decompress(data)
-    except (OSError, ValueError) as err:
-        raise PipelineError(f'bz2: {err}') from err
-    with _eccodes_lock:
-        h = eccodes.codes_new_from_message(raw)
-        try:
-            grid_type = eccodes.codes_get(h, 'gridType')
-            if grid_type == 'regular_ll':
-                ni, nj = eccodes.codes_get(h, 'Ni'), eccodes.codes_get(h, 'Nj')
-                lat1 = eccodes.codes_get_double(h, 'latitudeOfFirstGridPointInDegrees')
-                lat2 = eccodes.codes_get_double(h, 'latitudeOfLastGridPointInDegrees')
-                lon1 = eccodes.codes_get_double(h, 'longitudeOfFirstGridPointInDegrees')
-                dlon = eccodes.codes_get_double(h, 'iDirectionIncrementInDegrees')
-                dlat = eccodes.codes_get_double(h, 'jDirectionIncrementInDegrees')
-                north_first = eccodes.codes_get(h, 'jScansPositively') == 0
-            elif grid_type == 'unstructured_grid':
-                ni = nj = 0
-            else:
-                raise PipelineError(f'unexpected grid type {grid_type}')
-            values = eccodes.codes_get_values(h).astype(np.float64)
-            if eccodes.codes_get(h, 'bitmapPresent'):
-                values[values == eccodes.codes_get_double(h, 'missingValue')] = np.nan
-            run = f"{eccodes.codes_get(h, 'dataDate'):08d}{eccodes.codes_get(h, 'dataTime') // 100:02d}"
-            eccodes.codes_set(h, 'stepUnits', 'h')
-            step = eccodes.codes_get_long(h, 'endStep')
-        except PipelineError:
-            raise
-        except Exception as err:  # ecCodes raises its own exception types
-            raise PipelineError(f'GRIB: {err}') from err
-        finally:
-            eccodes.codes_release(h)
+        h = eccodes.codes_new_from_message(data)
+    except Exception as err:
+        raise PipelineError(f'GRIB: {err}') from err
+    try:
+        if eccodes.codes_get(h, 'gridType') != 'unstructured_grid':
+            raise PipelineError(f"unexpected grid type {eccodes.codes_get(h, 'gridType')}")
+        grid = eccodes.codes_get_string(h, 'uuidOfHGrid')
+        values = eccodes.codes_get_values(h).astype(np.float64)
+        if eccodes.codes_get(h, 'bitmapPresent'):
+            values[values == eccodes.codes_get_double(h, 'missingValue')] = np.nan
+        run = f"{eccodes.codes_get(h, 'dataDate'):08d}{eccodes.codes_get(h, 'dataTime') // 100:02d}"
+        eccodes.codes_set(h, 'stepUnits', 'h')
+        step = eccodes.codes_get_long(h, 'endStep')
+    except PipelineError:
+        raise
+    except Exception as err:  # ecCodes raises its own exception types
+        raise PipelineError(f'GRIB: {err}') from err
+    finally:
+        eccodes.codes_release(h)
     if not np.all(np.isfinite(values)):
         raise PipelineError('missing values in field')
-    if grid_type == 'unstructured_grid':
-        return Field(values, None, run, step)
-    if values.size != ni * nj:
-        raise PipelineError(f'value count {values.size} != {ni}×{nj}')
-    values = values.reshape(nj, ni)
-    if not north_first:
-        values = values[::-1]
-    west = lon1 - 360 if lon1 > 180 else lon1
-    return Field(values, Grid(west, max(lat1, lat2), dlon, dlat, ni, nj), run, step)
+    return Field(values, grid, run, step)
 
 
 # ---------------------------------------------------------------------------------------------- build
@@ -517,11 +567,12 @@ def build_run(
     out: Path,
     *,
     previous: str | None = None,
+    fetch: Callable[[str], bytes] = http_get,
+    decoder: Callable[[bytes], Field] = decode_grib,
+    grid: Grid = TARGET_GRID,
     global_run: tuple[datetime, int] | None = None,
     area: Grid = AREA,
     blend: int = BLEND,
-    fetch: Callable[[str], bytes] = http_get,
-    decoder: Callable[[bytes], Field] = decode_grib,
     max_step: int = MAX_STEP,
     factor: int = DOWNSAMPLE,
     tile_size: int = TILE_SIZE,
@@ -529,104 +580,109 @@ def build_run(
 ) -> Stats:
     """Download, decode and encode one run into {out}/{run}/, then write {out}/latest.json.
 
-    With `global_run` = (ICON global run, step offset) the output covers `area`, ICON global filling what lies outside
-    ICON-EU; without it, the ICON-EU grid. The run is assembled in a temporary folder and renamed when complete; on
+    ICON-EU goes onto `grid`. With `global_run` = (ICON global run, step offset) the output covers `area` instead, ICON
+    global filling what lies outside `grid`. The run is assembled in a temporary folder and renamed when complete; on
     any error nothing of it is left in {out} and latest.json is not touched.
     """
     name = run_name(run)
-    hh = f'{run.hour:02d}'
     stats = Stats()
     tmp = out / f'.tmp-{name}'
     final = out / name
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True)
     try:
+        coords = {}
+        for param in ('CLAT', 'CLON'):
+            try:
+                coords[param] = decoder(fetch(file_url(param, run, 0)))
+            except Exception as err:
+                raise PipelineError(f'{param}: grid coordinates not available: {err}') from err
+        if coords['CLAT'].grid != coords['CLON'].grid:
+            raise PipelineError('CLAT and CLON are on different grids')
+        source_grid = coords['CLAT'].grid
+        started = time.monotonic()
+        remap = build_remap(coords['CLAT'].values, coords['CLON'].values, grid)
+        print(f'  Interpolation weights for {remap.sources} cells → {grid.width} × {grid.height} points: {time.monotonic() - started:.0f} s')
 
-        def load(label: str, urls: dict[str, tuple[str, int]], expect_run: str) -> dict[str, Field]:
-            """Download and decode in parallel; key → (url, step); every file must hold `expect_run` and its step."""
+        land = None
+        try:
+            land_field = decoder(fetch(file_url('FR_LAND', run, 0)))
+            if land_field.grid != source_grid:
+                raise PipelineError('different grid')
+            land = remap.apply(land_field.values)
+        except Exception as err:
+            print(f'  Land mask not available ({err}) – keeping all tiles.')
 
-            def one(item: tuple[str, tuple[str, int]]) -> tuple[str, Field, int]:
-                key, (url, expect_step) = item
-                blob = fetch(url)
+        def load(label: str, urls: dict[str, tuple[str, int]], expect_run: str, expect_grid: str) -> dict[str, Field]:
+            """Download in parallel, then decode; key → (url, step); every file must hold `expect_run`, its step and
+            the grid `expect_grid`."""
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                blobs = dict(zip(urls, pool.map(fetch, [u for u, _ in urls.values()])))
+            stats.downloaded_files += len(blobs)
+            stats.downloaded_bytes += sum(len(b) for b in blobs.values())
+            fields = {}
+            for key, blob in blobs.items():
+                expect_step = urls[key][1]
                 try:
                     f = decoder(blob)
                 except Exception as err:
                     raise PipelineError(f'{label} {key} step {expect_step}: decoding failed: {err}') from err
                 if f.run != expect_run or f.step != expect_step:
                     raise PipelineError(f'{label} {key} step {expect_step}: file contains run {f.run} step {f.step}')
-                return key, f, len(blob)
+                if f.grid != expect_grid:
+                    raise PipelineError(f'{label} {key} step {expect_step}: grid differs from CLAT/CLON')
+                fields[key] = f
+            return fields
 
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                results = list(pool.map(one, urls.items()))
-            stats.downloaded_files += len(results)
-            stats.downloaded_bytes += sum(n for _, _, n in results)
-            return {key: f for key, f, _ in results}
-
-        land = None
-        try:
-            land = decoder(fetch(f'{BASE_URL}/{hh}/fr_land/{LAND_TEMPLATE.format(run=name)}')).values
-        except PipelineError as err:
-            print(f'  Land mask not available ({err}) – keeping all tiles.')
-
-        gname, ghh, offset, consts = None, '', 0, {}
-        if global_run:
-            gname, offset = run_name(global_run[0]), global_run[1]
-            ghh = f'{global_run[0].hour:02d}'
-            urls = {c: (f'{GLOBAL_BASE_URL}/{ghh}/{c}/{GLOBAL_CONST_TEMPLATE.format(run=gname, var=c.upper())}', 0) for c in GLOBAL_CONST}
-            consts = {c: f.values for c, f in load('ICON', urls, gname).items()}
-            cells = consts['clat'].shape
-            if consts['clon'].shape != cells or consts['fr_land'].shape != cells:
-                raise PipelineError('ICON global grid files differ in size')
-
-        def load_step(step: int) -> tuple[dict[str, Field], dict[str, Field] | None]:
-            urls = {key: (f'{BASE_URL}/{hh}/{d}/{FILE_TEMPLATE.format(run=name, step=step, var=d.upper())}', step) for d, key in VARIABLES.items()}
-            eu = load('ICON-EU', urls, name)
-            if not global_run:
-                return eu, None
-            urls = {}
-            for d, key in VARIABLES.items():
-                gs = global_step(d, offset + step)
-                urls[key] = (f'{GLOBAL_BASE_URL}/{ghh}/{d}/{GLOBAL_TEMPLATE.format(run=gname, step=gs, var=d.upper())}', gs)
-            return eu, load('ICON', urls, gname)
-
-        eu_grid: Grid | None = None
-        grid: Grid | None = None
         comp: Composite | None = None
-        meta_tiles: dict[str, dict] = {}
+        gname, global_grid, offset = None, '', 0
+        if global_run:
+            grun, offset = global_run
+            gname = run_name(grun)
+            gc = {}
+            for c in ('CLAT', 'CLON', 'FR_LAND'):
+                try:
+                    gc[c] = decoder(fetch(file_url(c, grun, 0, GLOBAL_BASE_URL)))
+                except Exception as err:
+                    raise PipelineError(f'ICON {c}: not available: {err}') from err
+                if gc[c].run != gname:
+                    raise PipelineError(f'ICON {c}: file contains run {gc[c].run}')
+            global_grid = gc['CLAT'].grid
+            if gc['CLON'].grid != global_grid or gc['FR_LAND'].grid != global_grid:
+                raise PipelineError('ICON global CLAT, CLON and FR_LAND are on different grids')
+            started = time.monotonic()
+            comp = composite(area, grid, gc['CLAT'].values, gc['CLON'].values, blend)
+            print(f'  ICON global {gname} (steps +{offset}) on {comp.targets.size} points around ICON-EU: {time.monotonic() - started:.0f} s')
+            if land is not None:
+                land = comp.compose(land, comp.interpolate(gc['FR_LAND'].values))
+        out_grid = comp.area if comp else grid
+        meta_tiles = tile_layout(out_grid, tile_size, land)
         prev_accum = prev_global_accum = None
         steps = []
+
+        def load_step(step: int) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray] | None]:
+            urls = {key: (file_url(param, run, step), step) for param, key in VARIABLES.items()}
+            eu = {key: remap.apply(f.values) for key, f in load('ICON-EU', urls, name, source_grid).items()}
+            if comp is None:
+                return eu, None
+            urls = {}
+            for param, key in VARIABLES.items():
+                gs = global_step(param, offset + step)
+                urls[key] = (file_url(param, global_run[0], gs, GLOBAL_BASE_URL), gs)
+            ring = {key: comp.interpolate(f.values) for key, f in load('ICON', urls, gname, global_grid).items()}
+            return eu, ring
 
         # Download the next step while the current one is encoded.
         with ThreadPoolExecutor(max_workers=1) as prefetch:
             pending = prefetch.submit(load_step, 0)
             for step in range(max_step + 1):
-                fields, global_fields = pending.result()
+                fields, ring = pending.result()
                 if step < max_step:
                     pending = prefetch.submit(load_step, step + 1)
 
-                if eu_grid is None:
-                    eu_grid = grid = fields['u'].grid
-                    if land is not None and land.shape != (eu_grid.height, eu_grid.width):
-                        print('  Land mask has a different grid – keeping all tiles.')
-                        land = None
-                    if global_run:
-                        comp = composite(area, eu_grid, consts['clat'], consts['clon'], blend)
-                        grid = area
-                        if land is not None:
-                            land = comp.compose(land, comp.interpolate(consts['fr_land']))
-                    meta_tiles = tile_layout(grid, tile_size, land)
-                for key, f in fields.items():
-                    if f.grid != eu_grid:
-                        raise PipelineError(f'{key} step {step}: grid differs from u_10m')
-
-                raw = {key: f.values for key, f in fields.items()}
-                values = physical(raw, prev_accum)
-                prev_accum = raw['tot_prec']
+                values = physical(fields, prev_accum)
+                prev_accum = fields['tot_prec']
                 if comp is not None:
-                    for key, f in global_fields.items():
-                        if f.grid is not None or f.values.shape != consts['clat'].shape:
-                            raise PipelineError(f'ICON {key} step {offset + step}: grid differs from CLAT')
-                    ring = {key: comp.interpolate(f.values) for key, f in global_fields.items()}
                     ring_values = physical(ring, prev_global_accum)
                     prev_global_accum = ring['tot_prec']
                     values = {key: comp.compose(values[key], ring_values[key]) for key in values}
@@ -644,8 +700,7 @@ def build_run(
                         stats.write(path, data)
                 steps.append({'step': step, 'time': iso(run + timedelta(hours=step))})
 
-        assert grid is not None and eu_grid is not None
-        small = downsampled(grid, factor)
+        small = downsampled(out_grid, factor)
         meta = {
             'version': 1,
             'model': 'ICON-EU + ICON' if comp else 'ICON-EU',
@@ -656,7 +711,7 @@ def build_run(
             'runTime': iso(run),
             'generated': iso(datetime.now(timezone.utc)),
             'steps': steps,
-            'grid': grid.as_json(),
+            'grid': out_grid.as_json(),
             'map': {'factor': factor, 'path': 'map/step_{step}.png', **small.as_json()},
             'tiles': {
                 'size': tile_size,
@@ -674,7 +729,7 @@ def build_run(
         }
         if comp:
             meta['sources'] = {
-                'ICON-EU': {'run': name, **eu_grid.bbox(0, 0, eu_grid.width, eu_grid.height)},
+                'ICON-EU': {'run': name, **grid.bbox(0, 0, grid.width, grid.height)},
                 'ICON': {'run': gname, 'stepOffset': offset, 'blend': blend, 'use': 'outside ICON-EU, faded into its edge over `blend` grid points'},
             }
         stats.write(tmp / 'meta.json', json.dumps(meta, separators=(',', ':')).encode())
@@ -703,6 +758,17 @@ def published_runs(path: Path | None) -> tuple[str | None, str | None]:
         return None, None
     valid = lambda v: v if isinstance(v, str) and re.fullmatch(r'\d{10}', v) else None  # noqa: E731
     return (valid(data.get('run')), valid(data.get('previous'))) if isinstance(data, dict) else (None, None)
+
+
+def check_published_age(published: str | None, now: datetime, max_age_h: float = MAX_PUBLISHED_AGE_H) -> None:
+    """Fail when nothing newer can be published and the published data is too old (e.g. DWD changed its paths)."""
+    if published is None:
+        raise PipelineError('nothing published and no complete run at the DWD – check the source (BASE_URL)')
+    age = (now - parse_run(published)).total_seconds() / 3600
+    if age > max_age_h:
+        raise PipelineError(
+            f'published run {published} is {age:.0f} h old and the DWD has no newer complete run – check the source (BASE_URL)'
+        )
 
 
 def summary(lines: list[str]) -> None:
@@ -742,6 +808,7 @@ def main(argv: list[str] | None = None) -> int:
     if run is None:
         summary(['### Wind data', f'Nothing to publish – the published run ({published or "none"}) stays.'])
         set_output('run', '')
+        check_published_age(published, datetime.now(timezone.utc))
         return 0
 
     global_run = select_global(run, dwd_listing, args.steps)
